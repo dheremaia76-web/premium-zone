@@ -43,15 +43,52 @@ Isolation is enforced at the **database**, not faked in application code.
 - **Every AI call is logged** to `ai_request_log` (provider, model, tokens in/out, cost,
   outcome) — the same record that powers usage metering and billing.
 
+### Per-tenant isolation & monitoring
+
+Every tenant is metered and monitored **independently** — usage never mingles across
+customers, from the raw request all the way to the billing rollup.
+
+- **Independent metering.** Each AI request is written to `ai_request_log` under the
+  tenant's own RLS scope. A nightly rollup produces that tenant's `tenant_usage_summary`
+  and `tenant_request_usage_daily` time-series — computed only from rows that tenant owns.
+- **Tenant-owned limits.** Each tenant carries its own `tenant_ai_token_budget` and
+  `tenant_ai_model_allowlist`; budgets and allowed models are enforced per tenant, not
+  globally.
+- **No leakage by construction.** Usage reads run **inside** the tenant transaction, so a
+  rollup physically cannot pull another tenant's rows. The one global reporting table is
+  written through a separate, explicitly non-tenant path — the boundary is deliberate, not
+  incidental.
+- **Same isolation for async work.** Background jobs meter and monitor through the identical
+  tenant-transaction wrapper, so nothing leaks through the queue.
+
+### Layered enforcement (defense-in-depth)
+
+A request touching tenant data passes **five independent checks** — any one of them alone
+would contain a mistake in the others:
+
+```
+1. JWT            → identifies the user AND the tenant (per-tenant token)
+2. RBAC guard     → role/permission checked at controller entry
+3. RLS policy     → database refuses rows outside the tenant
+4. Bound-param    → tenant id set via set_config(...,$1,...), never interpolated
+   tenant binding
+5. Budget / gate  → per-model concurrency + dollar budget before any AI spend
+```
+
+Isolation isn't trusted to a single layer. If application code has a bug, RLS still holds;
+if a query is malformed, the non-superuser role still can't cross tenants.
+
 ### What this defends against
 
 | Threat | Control |
 |--------|---------|
 | One tenant reading another's data | RLS + non-superuser role + shared transaction wrapper |
+| Usage/metering bleeding across tenants | Per-tenant logging + rollup read inside tenant transaction |
 | SQL injection → cross-tenant leak | Bound-parameter tenant context, no interpolated SQL |
 | API-key leakage | Encrypted at rest, never logged, never returned |
 | Privilege escalation to operator tools | Controller-entry RBAC guards |
-| Runaway AI cost / abuse | Per-model concurrency + dollar-budget enforcement, full audit log |
+| Runaway AI cost / abuse | Per-tenant budget + per-model concurrency, full audit log |
+| A single failed layer | Four other independent checks still enforce isolation |
 
 ---
 

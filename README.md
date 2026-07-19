@@ -163,6 +163,129 @@ doesn't fill in a long wizard by hand — the AI does the heavy lifting and they
 
 ---
 
+## Module map & tenant boundary
+
+The API is ~47 modules, but they fall into **three clean layers**. What matters for
+trust is *which layer a module lives in* — because that decides whether it can ever touch
+a tenant's data.
+
+```
+┌───────────────────────────────────────────────────────────────┐
+│ SHARED-CORE  (no tenant concept — infra every module builds on)│
+│   common/tenant   TenantContextService · RLS binding           │
+│   common/crypto   Tenant + Platform encryption (AES-256-GCM)   │
+│   common/queue    BullMQ queues/workers                        │
+│   common/concurrency  Redis semaphores (fair-share lanes)      │
+│   auth · rbac · config · health · scheduling                   │
+└───────────────┬───────────────────────────────┬───────────────┘
+                │ every module depends inward    │
+   ┌────────────▼─────────────┐     ┌────────────▼─────────────┐
+   │ TENANT-OWNED  (RLS-scoped)│     │ PLATFORM-OWNED (operator) │
+   │  ai-agents  people        │     │  platform-admin           │
+   │  lead-intake  automation  │     │  platform-ai (pooled keys)│
+   │  invoices  payments       │     │  onboarding copilot       │
+   │  projects  proposals      │     │  image-studio (FAL)       │
+   │  email · sms · messenger  │     │  ai-terms-drafting        │
+   │  tenant-settings/branding │     │  ai-registry (catalog)    │
+   │  tenant-sso  users  tags  │     │  module-catalog · pricing │
+   │  documents  notifications │     │                           │
+   │  help-widget  audit-log   │     │  uses PlatformEncryption  │
+   │  …27 more                 │     │  + PlatformTokenBudget    │
+   │  uses TenantEncryption    │     │  NEVER a tenant tx/key    │
+   └───────────────────────────┘     └───────────────────────────┘
+        connected to a tenant              disconnected from tenants
+        (per-request RLS transaction)      (operator keys + budget only)
+```
+
+**The boundary is a hard rule, not a convention:**
+- A **tenant-owned** module only ever reads/writes inside a
+  `withTenantTransaction()` — so its data is physically confined to one tenant.
+- A **platform-owned** module (onboarding copilot, image studio, terms drafting) uses the
+  **operator's** encrypted keys and budget via `PlatformAiRequestService` /
+  `PlatformEncryptionService`, and has **no tenant transaction** — it can't pull tenant
+  rows even by accident.
+- The two encryption services are separate on purpose: `TenantEncryptionService` never
+  decrypts a platform key, and `PlatformEncryptionService` never decrypts a tenant key.
+
+### The backbone every module leans on
+
+A handful of core services carry the isolation guarantees so no module re-invents them:
+
+| Service | Job | Who depends on it |
+|---------|-----|-------------------|
+| `TenantContextService` | Binds the current tenant + RLS transaction (AsyncLocalStorage) | ~all tenant modules |
+| `ModelRouterService` | Picks AI model (BYOK → pooled → default), enforces gates | AI runtime, lead detector |
+| `AiConcurrencyService` | Per-tenant fairness lanes (voice/chat/background) | agent runtime, worker |
+| `TenantEncryptionService` | AES-256-GCM for tenant secrets at rest | AI config, OAuth, SMS/SSO |
+| `GuardrailsService` | Per-tenant rate limit + token hard-stop + intent block | agent runtime |
+| `TokenBudgetService` | Per-tenant monthly token cap | agent engine, terms drafting |
+
+### Data ownership — per-tenant vs global
+
+Of **104 entities, 97 are tenant-scoped** (carry `tenant_id`, protected by RLS). Only
+**7 are global** — and none of them hold customer business data:
+
+| Global entity | Why it's shared |
+|---------------|-----------------|
+| `Tenant` | the tenant registry itself (the root; queried by id/slug) |
+| `AiProvider`, `AiModel` | the AI catalog (Anthropic, OpenAI, model list) — reference data |
+| `Permission`, `Role` | RBAC templates |
+| `ModuleCatalog` | the feature/module registry |
+| `User` | login identity (a user can belong to multiple tenants) |
+
+Operator metering tables (`tenant_usage_summary`, `tenant_request_usage_daily`,
+`tenant_data_footprint`) are **computed rollups** — read-only from a tenant's side, written
+only by leader-run jobs.
+
+---
+
+## Scaling the core
+
+The core is designed to scale **horizontally where it counts**, and I'm honest about the
+parts that don't yet.
+
+```
+        add instances ─┐                 ┌─ add instances
+                       ▼                 ▼
+              ┌──────────────┐   ┌──────────────┐
+   nginx ───► │ api ×N       │   │ worker ×N    │  ← BullMQ cooperates
+              │ stateless    │   │ 5 queues     │    automatically
+              │ cluster mode │   │ fair-share   │
+              └──────┬───────┘   └──────┬───────┘
+                     └────────┬─────────┘
+                              ▼
+                   ┌────────────────────┐
+                   │ Postgres  (1 host) │ ◄── main bottleneck
+                   │ Redis     (1 host) │ ◄── queues/semaphores/metrics
+                   └────────────────────┘
+```
+
+**Scales cleanly (horizontal):**
+- **API** — fully **stateless**; each request binds a fresh tenant transaction, so nothing
+  is held in-process. Runs in PM2 **cluster mode** with zero-downtime `wait_ready` reloads.
+  Add instances → more throughput.
+- **Worker** — a separate process on the **same Redis queues**. BullMQ coordinates
+  automatically, so adding worker instances needs **no code change**. Per-tenant fairness
+  lanes (`AiConcurrencyService`) mean one heavy tenant can't starve the rest.
+- **Queues** — chat, background, eval, mail-intake, image-generation are independent, each
+  with its own concurrency; a spike in one doesn't block the others.
+
+**Natural bottlenecks (honest limits):**
+- **Postgres is a single host** — no read replicas or sharding yet. High write concurrency
+  or scan-heavy queries are the first ceiling. Clear next step: connection-pool tuning +
+  read replicas.
+- **Redis is a single instance** — fine at current load; a cluster would be the move under
+  sustained high queue/semaphore churn.
+- **Scheduled jobs are leader-only** (usage rollups, retention, alerts) — one instance runs
+  them. Jobs are idempotent / time-windowed, so a missed cycle self-heals, but it's a
+  known single-leader point.
+
+The design deliberately keeps **state in Postgres and Redis, never in a process** — which
+is exactly what lets the API and worker tiers scale out without sticky sessions or
+in-memory coordination.
+
+---
+
 ## Architecture at a glance
 
 ```

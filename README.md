@@ -71,6 +71,61 @@ A deliberately separated codebase — clear seams between HTTP, async work, and 
 
 ---
 
+## AI touchpoints
+
+AI isn't a single chat box bolted on — it's woven into the moments where it actually
+saves time. Every touchpoint is **fail-soft**: it proposes, never blocks, and the flow
+still completes if a model call fails.
+
+| Where | What the AI does |
+|-------|------------------|
+| **Signup / onboarding** | A conversational copilot interviews the user and **auto-fills** their setup from a few plain answers |
+| **Automation wizard** | Infers ready-to-use automation rules from the onboarding session — the user just accepts or edits |
+| **Draft-for-me copy** | Generates first-draft text (descriptions, replies, brand copy) the user can keep or rewrite |
+| **Brand copy** | Produces on-brand wording from the tenant's own details |
+| **Image studio** | Generate and edit images from a chat-style interface (FAL.ai) |
+| **Terms drafting** | Drafts T&Cs / policies from a website + tenant data |
+| **Lead intake** | Classifies and enriches inbound leads as they arrive |
+| **Help widget** | An embedded, tenant-scoped chat assistant |
+
+Routing is centralized: `ModelRouterService` picks the model (tenant BYOK → platform
+pooled → default), enforces per-model concurrency and a dollar budget, and logs every
+call to `ai_request_log`.
+
+## AI-guided onboarding
+
+The goal is **time-to-value in minutes, not forms for an afternoon.** A new customer
+doesn't fill in a long wizard by hand — the AI does the heavy lifting and they confirm.
+
+```
+1. Sign up            → email in, tenant + user created, workspace ready
+2. Copilot interview  → a few plain-language questions
+3. AI auto-fill       → copilot infers settings & brand details from the answers
+4. Automation wizard  → AI proposes automation rules from the session
+5. Review & accept    → user tweaks, confirms — done
+```
+
+- **Platform-owned AI** runs the copilot (not the tenant's own key), so onboarding works
+  before a customer has configured anything.
+- Each step is **RLS-scoped** and **audit-logged** like everything else — the guided path
+  doesn't weaken the security model.
+- Because every touchpoint is fail-soft, a slow or failed model call **never traps a new
+  user** mid-signup.
+
+## Standout features
+
+- **True multi-tenancy** — database-enforced isolation (RLS + non-superuser), not
+  application-layer filtering.
+- **BYOK *and* pooled AI** — customers can bring their own provider keys, or use the
+  platform's — with the same routing, budgeting, and metering either way.
+- **Usage-metered AI billing** — every call priced and rolled up, so AI spend is
+  transparent and chargeable.
+- **AI-guided onboarding** — conversational setup that fills itself in.
+- **White-label ready** — per-tenant branding and SSO.
+- **Zero-downtime deploys** — clustered API with `wait_ready` reloads.
+
+---
+
 ## Architecture at a glance
 
 ```

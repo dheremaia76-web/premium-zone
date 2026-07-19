@@ -1,8 +1,8 @@
 # Premium Zone
 
-A multi-tenant, AI-powered automation platform. Businesses sign up, get an isolated
-workspace, and use built-in AI to automate everyday work — image generation and
-editing, auto-filled onboarding, "draft-for-me" copy, and a conversational setup guide.
+A multi-tenant, AI-powered automation SaaS. Businesses sign up, get a fully isolated
+workspace, and use built-in AI to automate everyday work — image generation and editing,
+auto-filled onboarding, "draft-for-me" copy, and a conversational setup guide.
 
 **Live:** https://premiumzone.com.au
 
@@ -28,11 +28,12 @@ editing, auto-filled onboarding, "draft-for-me" copy, and a conversational setup
 
 ## Engineering notes
 
-- **Tenant isolation via Postgres RLS** — the app connects as a non-superuser so
-  every query is scoped to its tenant at the database level, not just in code.
+- **True multi-tenancy via Postgres RLS** — the app connects as a non-superuser, so
+  every query is automatically scoped to its tenant at the database level, not just in
+  application code. One customer can never see another's data.
 - **Async by default** — heavy AI work runs on BullMQ workers, keeping the API fast.
-- **Fail-soft AI** — AI features propose, never block; if a model call fails the
-  user flow still completes.
+- **Fail-soft AI** — AI features propose, never block; if a model call fails the user
+  flow still completes.
 
 ---
 
